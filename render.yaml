@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: hostel-food-face-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.14.6"
+      - key: DATABASE_URL
+        sync: false
+      - key: DB_SSLMODE
+        value: require
+      - key: JWT_SECRET
+        sync: false
+      - key: JWT_ALGORITHM
+        value: HS256
+      - key: ACCESS_TOKEN_MINUTES
+        value: "480"
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: WARDEN_USERNAME
+        sync: false
+      - key: WARDEN_PASSWORD
+        sync: false
+      - key: ROOM_WARDEN_USERNAME
+        sync: false
+      - key: ROOM_WARDEN_PASSWORD
+        sync: false

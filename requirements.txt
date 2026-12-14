@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+PyJWT
+pwdlib[argon2]
+python-dotenv
+python-multipart
+psycopg[binary]
+openpyxl
+httpx
+alembic
