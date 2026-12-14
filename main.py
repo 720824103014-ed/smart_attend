@@ -1,6 +1,7 @@
 import datetime as dt
 import io
 import json
+import math
 import os
 import re
 from contextlib import asynccontextmanager
@@ -259,6 +260,28 @@ class AuditLog(Base):
         nullable=False,
     )
 
+class BiometricConfigRecord(Base):
+    __tablename__ = "biometric_configs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    verified_threshold: Mapped[float] = mapped_column(Float, default=0.64, nullable=False)
+    single_candidate_threshold: Mapped[float] = mapped_column(Float, default=0.68, nullable=False)
+    ambiguous_floor: Mapped[float] = mapped_column(Float, default=0.48, nullable=False)
+    min_margin: Mapped[float] = mapped_column(Float, default=0.10, nullable=False)
+    required_consecutive_frames: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    min_sharpness_laplacian_var: Mapped[float] = mapped_column(Float, default=18.0, nullable=False)
+    min_temporal_mad: Mapped[float] = mapped_column(Float, default=0.70, nullable=False)
+    max_glare_fraction: Mapped[float] = mapped_column(Float, default=0.18, nullable=False)
+    max_moire_ratio: Mapped[float] = mapped_column(Float, default=1.85, nullable=False)
+    calibrated_on_dataset: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    calibration_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
 # ==================================================
 # 3. AUTHENTICATION & SCHEMAS
 # ==================================================
@@ -335,6 +358,9 @@ class StudentInfo(BaseModel):
     registration_date: dt.date
     is_active: bool
     has_face_template: bool = False
+    has_arcface_template: bool = False
+    has_legacy_template: bool = False
+    needs_arcface_reenrollment: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -348,6 +374,11 @@ class FaceTemplateBatchCreate(BaseModel):
     templates: List[List[float]] = Field(min_length=1, max_length=10)
     model_name: str = "ArcFace-MobileFaceNet"
     model_version: str = "ArcFace-MobileFaceNet-v1"
+
+class FaceDuplicateCheckRequest(BaseModel):
+    templates: List[List[float]] = Field(min_length=1, max_length=10)
+    exclude_student_uuid: Optional[str] = Field(default=None, max_length=36)
+    threshold: float = Field(default=0.55, ge=0.0, le=1.0)
 
 class FaceTemplateInfo(BaseModel):
     student_uuid: str
@@ -373,8 +404,8 @@ class AttendanceBatchItem(BaseModel):
     meal: Literal["Breakfast", "Lunch", "Snacks", "Dinner"]
     date: dt.date
     timestamp: datetime
-    verification_method: str = "Face Recognition"
-    match_score: Optional[float] = None
+    verification_method: Literal["Face Recognition", "Manual"] = "Face Recognition"
+    match_score: Optional[float] = Field(default=None, ge=0, le=1)
     device_id: Optional[str] = None
 
 class AttendanceBatchSyncRequest(BaseModel):
@@ -395,6 +426,22 @@ class MealLogInfo(BaseModel):
     timestamp: datetime
     verification_method: str
     match_score: Optional[float]
+
+class BiometricConfigUpdate(BaseModel):
+    verified_threshold: float = Field(default=0.64, ge=0.40, le=0.95)
+    single_candidate_threshold: float = Field(default=0.68, ge=0.40, le=0.95)
+    ambiguous_floor: float = Field(default=0.48, ge=0.20, le=0.85)
+    min_margin: float = Field(default=0.10, ge=0.0, le=0.50)
+    required_consecutive_frames: int = Field(default=3, ge=2, le=8)
+    min_sharpness_laplacian_var: float = Field(default=18.0, ge=5.0, le=200.0)
+    min_temporal_mad: float = Field(default=0.70, ge=0.1, le=20.0)
+    max_glare_fraction: float = Field(default=0.18, ge=0.02, le=0.80)
+    max_moire_ratio: float = Field(default=1.85, ge=1.10, le=5.00)
+    calibrated_on_dataset: bool = True
+    calibration_notes: Optional[str] = Field(default=None, max_length=500)
+
+class BiometricConfigInfo(BiometricConfigUpdate):
+    updated_at: datetime
 
 # ==================================================
 # 4. DATABASE DEPENDENCY & RBAC
@@ -473,11 +520,11 @@ def log_audit(db: Session, user_id: Optional[int], action: str, entity_type: str
 
 def ensure_schema_columns():
     Base.metadata.create_all(engine)
-    with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE students ADD COLUMN IF NOT EXISTS room_number VARCHAR(50);"))
-        conn.execute(text("ALTER TABLE students ADD COLUMN IF NOT EXISTS student_id VARCHAR(32);"))
-        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_students_student_id ON students(student_id);"))
-        if engine.dialect.name == "postgresql":
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE students ADD COLUMN IF NOT EXISTS room_number VARCHAR(50);"))
+            conn.execute(text("ALTER TABLE students ADD COLUMN IF NOT EXISTS student_id VARCHAR(32);"))
+            conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_students_student_id ON students(student_id);"))
             conn.execute(text("ALTER TABLE face_templates ADD COLUMN IF NOT EXISTS template_index INTEGER NOT NULL DEFAULT 0;"))
             conn.execute(text("ALTER TABLE face_templates ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;"))
             conn.execute(text("ALTER TABLE face_templates ALTER COLUMN model_version TYPE VARCHAR(64);"))
@@ -615,11 +662,52 @@ def _generate_next_student_id(db: Session) -> str:
                 max_seq = val
     return f"{prefix}{max_seq + 1:06d}"
 
+def _normalize_vec(vec: List[float]) -> Optional[List[float]]:
+    if not vec:
+        return None
+    if any((not math.isfinite(v)) for v in vec):
+        return None
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm <= 1e-8:
+        return None
+    return [v / norm for v in vec]
+
+
+def _cosine_similarity(a: List[float], b: List[float]) -> float:
+    if len(a) != len(b) or not a:
+        return -1.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    if na <= 1e-8 or nb <= 1e-8:
+        return -1.0
+    return dot / (na * nb)
+
+
+def _student_template_flags(db: Session) -> tuple[set[str], set[str]]:
+    """Returns (arcface_128d_uuids, legacy_192d_uuids) across active face templates."""
+    rows = db.execute(
+        select(FaceTemplate.student_uuid, FaceTemplate.embedding_dimension).where(
+            FaceTemplate.is_active == True
+        )
+    ).all()
+    arcface_uuids: set[str] = set()
+    legacy_uuids: set[str] = set()
+    for suuid, dim in rows:
+        if dim == 128:
+            arcface_uuids.add(suuid)
+        else:
+            legacy_uuids.add(suuid)
+    return arcface_uuids, legacy_uuids
+
+
 # Helper to enrich student info with campus and hostel code
 def serialize_student(
     student: StudentRecord,
     db: Session,
     has_template: Optional[bool] = None,
+    has_arcface: Optional[bool] = None,
+    has_legacy: Optional[bool] = None,
     campus_map: Optional[Dict[int, str]] = None,
     hostel_map: Optional[Dict[int, str]] = None,
 ) -> StudentInfo:
@@ -641,8 +729,20 @@ def serialize_student(
             if h:
                 hostel_code = h.hostel_code
 
+    if has_arcface is None or has_legacy is None:
+        dims = db.scalars(
+            select(FaceTemplate.embedding_dimension).where(
+                FaceTemplate.student_uuid == student.student_uuid,
+                FaceTemplate.is_active == True,
+            )
+        ).all()
+        if has_arcface is None:
+            has_arcface = any(d == 128 for d in dims)
+        if has_legacy is None:
+            has_legacy = any(d != 128 for d in dims)
+
     if has_template is None:
-        has_template = db.scalar(select(FaceTemplate.id).where(FaceTemplate.student_uuid == student.student_uuid)) is not None
+        has_template = bool(has_arcface)
 
     return StudentInfo(
         id=student.id,
@@ -661,7 +761,10 @@ def serialize_student(
         year=student.year,
         registration_date=student.registration_date,
         is_active=student.is_active,
-        has_face_template=has_template,
+        has_face_template=bool(has_template),
+        has_arcface_template=bool(has_arcface),
+        has_legacy_template=bool(has_legacy),
+        needs_arcface_reenrollment=bool(student.is_active and not has_arcface),
         created_at=student.created_at,
         updated_at=student.updated_at,
     )
@@ -698,6 +801,33 @@ def serialize_attendance(log: MealLogRecord, db: Session) -> MealLogInfo:
 # ==================================================
 # 6. ROOT & AUTHENTICATION
 # ==================================================
+
+def _get_or_create_biometric_config(db: Session) -> BiometricConfigRecord:
+    cfg = db.scalar(select(BiometricConfigRecord).order_by(BiometricConfigRecord.id.asc()))
+    if cfg is None:
+        cfg = BiometricConfigRecord()
+        db.add(cfg)
+        db.commit()
+        db.refresh(cfg)
+    return cfg
+
+
+def _serialize_biometric_config(cfg: BiometricConfigRecord) -> BiometricConfigInfo:
+    return BiometricConfigInfo(
+        verified_threshold=cfg.verified_threshold,
+        single_candidate_threshold=cfg.single_candidate_threshold,
+        ambiguous_floor=cfg.ambiguous_floor,
+        min_margin=cfg.min_margin,
+        required_consecutive_frames=cfg.required_consecutive_frames,
+        min_sharpness_laplacian_var=cfg.min_sharpness_laplacian_var,
+        min_temporal_mad=cfg.min_temporal_mad,
+        max_glare_fraction=cfg.max_glare_fraction,
+        max_moire_ratio=cfg.max_moire_ratio,
+        calibrated_on_dataset=cfg.calibrated_on_dataset,
+        calibration_notes=cfg.calibration_notes,
+        updated_at=cfg.updated_at,
+    )
+
 
 @app.get("/health")
 def health_check():
@@ -757,6 +887,46 @@ def list_campuses(db: DBSession):
 @app.get("/hostels", response_model=List[HostelInfo])
 def list_hostels(db: DBSession):
     return db.scalars(select(Hostel).where(Hostel.is_active == True).order_by(Hostel.id.asc())).all()
+
+@app.get("/config/biometrics", response_model=BiometricConfigInfo)
+def get_biometric_config(
+    user: Annotated[User, Depends(require_roles("admin", "warden", "room_warden"))],
+    db: DBSession,
+):
+    return _serialize_biometric_config(_get_or_create_biometric_config(db))
+
+@app.put("/admin/config/biometrics", response_model=BiometricConfigInfo)
+def update_biometric_config(
+    request: BiometricConfigUpdate,
+    admin: Annotated[User, Depends(require_roles("admin"))],
+    db: DBSession,
+):
+    if request.ambiguous_floor >= request.verified_threshold:
+        raise HTTPException(400, "ambiguous_floor must be strictly lower than verified_threshold")
+    cfg = _get_or_create_biometric_config(db)
+    cfg.verified_threshold = request.verified_threshold
+    cfg.single_candidate_threshold = max(request.single_candidate_threshold, request.verified_threshold)
+    cfg.ambiguous_floor = request.ambiguous_floor
+    cfg.min_margin = request.min_margin
+    cfg.required_consecutive_frames = request.required_consecutive_frames
+    cfg.min_sharpness_laplacian_var = request.min_sharpness_laplacian_var
+    cfg.min_temporal_mad = request.min_temporal_mad
+    cfg.max_glare_fraction = request.max_glare_fraction
+    cfg.max_moire_ratio = request.max_moire_ratio
+    cfg.calibrated_on_dataset = request.calibrated_on_dataset
+    cfg.calibration_notes = request.calibration_notes
+    cfg.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(cfg)
+    log_audit(
+        db,
+        admin.id,
+        "UPDATE_BIOMETRIC_CONFIG",
+        "BiometricConfig",
+        str(cfg.id),
+        f"verified={cfg.verified_threshold}, margin={cfg.min_margin}, calibrated={cfg.calibrated_on_dataset}",
+    )
+    return _serialize_biometric_config(cfg)
 
 # ==================================================
 # 8. STUDENT ADMINISTRATION (DESKTOP ADMIN ONLY)
@@ -819,7 +989,7 @@ def create_student(
         raise HTTPException(409, "Duplicate student record or constraint failure")
 
     log_audit(db, admin.id, "ENROLL_STUDENT", "Student", student_uuid, f"Enrolled {name} ({roll_number}) in {campus.campus_code}, Hostel {hostel.hostel_code}")
-    return serialize_student(student, db, has_template=False)
+    return serialize_student(student, db, has_template=False, has_arcface=False, has_legacy=False)
 
 @app.get("/admin/students", response_model=List[StudentInfo])
 def list_students(
@@ -863,9 +1033,145 @@ def list_students(
     query = query.order_by(StudentRecord.name).offset(skip).limit(limit)
     students = db.scalars(query).all()
     
-    # Preload face template map
-    template_uuids = set(db.scalars(select(FaceTemplate.student_uuid)).all())
-    return [serialize_student(s, db, has_template=(s.student_uuid in template_uuids)) for s in students]
+    # Preload ArcFace 128-d vs legacy 192-d template maps
+    arcface_uuids, legacy_uuids = _student_template_flags(db)
+    campus_map = {c.id: c.campus_code for c in db.scalars(select(Campus)).all()}
+    hostel_map = {h.id: h.hostel_code for h in db.scalars(select(Hostel)).all()}
+    return [
+        serialize_student(
+            s,
+            db,
+            has_template=(s.student_uuid in arcface_uuids),
+            has_arcface=(s.student_uuid in arcface_uuids),
+            has_legacy=(s.student_uuid in legacy_uuids),
+            campus_map=campus_map,
+            hostel_map=hostel_map,
+        )
+        for s in students
+    ]
+
+@app.get("/admin/students/reenrollment-needed")
+def list_students_needing_arcface_reenrollment(
+    admin: Annotated[User, Depends(require_roles("admin"))],
+    db: DBSession,
+):
+    """
+    Lists active students who do not yet have an active 128-d ArcFace template
+    (either no templates at all, or only legacy 192-d templates preserved intact).
+    """
+    students = db.scalars(
+        select(StudentRecord).where(StudentRecord.is_active == True).order_by(StudentRecord.name.asc())
+    ).all()
+    arcface_uuids, legacy_uuids = _student_template_flags(db)
+    campus_map = {c.id: c.campus_code for c in db.scalars(select(Campus)).all()}
+    hostel_map = {h.id: h.hostel_code for h in db.scalars(select(Hostel)).all()}
+
+    needing = []
+    legacy_only_count = 0
+    no_template_count = 0
+
+    for s in students:
+        has_arc = s.student_uuid in arcface_uuids
+        has_leg = s.student_uuid in legacy_uuids
+        if has_arc:
+            continue
+        if has_leg:
+            legacy_only_count += 1
+            reason = "Legacy 192-d template only — re-enroll with ArcFace 128-d"
+        else:
+            no_template_count += 1
+            reason = "No face template enrolled"
+        needing.append({
+            "student_uuid": s.student_uuid,
+            "student_id": s.student_id,
+            "name": s.name,
+            "roll_number": s.roll_number,
+            "campus_code": campus_map.get(s.campus_id, s.college),
+            "hostel_code": hostel_map.get(s.hostel_id),
+            "room_number": s.room_number,
+            "department": s.department,
+            "academic_year": s.academic_year,
+            "has_legacy_192d_template": has_leg,
+            "has_arcface_template": False,
+            "reason": reason,
+        })
+
+    return {
+        "total_active_students": len(students),
+        "arcface_enrolled_count": len(students) - len(needing),
+        "legacy_only_count": legacy_only_count,
+        "no_template_count": no_template_count,
+        "needs_reenrollment_count": len(needing),
+        "students_needing_reenrollment": needing,
+    }
+
+
+@app.post("/admin/students/check-face-duplicate")
+def check_duplicate_enrolled_face(
+    request: FaceDuplicateCheckRequest,
+    admin: Annotated[User, Depends(require_roles("admin"))],
+    db: DBSession,
+):
+    """
+    Compares candidate 128-d ArcFace embeddings against existing active students'
+    128-d ArcFace templates and warns if a face closely resembles someone else.
+    """
+    probe_vecs: List[List[float]] = []
+    for raw in request.templates:
+        if len(raw) != 128:
+            raise HTTPException(400, "Duplicate check requires 128-d ArcFace templates")
+        norm = _normalize_vec([float(v) for v in raw])
+        if norm is None:
+            raise HTTPException(400, "Face embedding contains invalid or zero values")
+        probe_vecs.append(norm)
+
+    rows = db.execute(
+        select(FaceTemplate, StudentRecord)
+        .join(StudentRecord, StudentRecord.student_uuid == FaceTemplate.student_uuid)
+        .where(
+            StudentRecord.is_active == True,
+            FaceTemplate.is_active == True,
+            FaceTemplate.embedding_dimension == 128,
+        )
+    ).all()
+
+    hostel_map = {h.id: h.hostel_code for h in db.scalars(select(Hostel)).all()}
+    campus_map = {c.id: c.campus_code for c in db.scalars(select(Campus)).all()}
+    best_by_student: Dict[str, Dict[str, Any]] = {}
+
+    for tpl, stu in rows:
+        if request.exclude_student_uuid and stu.student_uuid == request.exclude_student_uuid:
+            continue
+        try:
+            stored = json.loads(tpl.embedding)
+        except Exception:
+            continue
+        if not isinstance(stored, list) or len(stored) != 128:
+            continue
+        stored_norm = _normalize_vec([float(v) for v in stored])
+        if stored_norm is None:
+            continue
+        max_sim = max(_cosine_similarity(p, stored_norm) for p in probe_vecs)
+        prev = best_by_student.get(stu.student_uuid)
+        if prev is None or max_sim > prev["similarity"]:
+            best_by_student[stu.student_uuid] = {
+                "student_uuid": stu.student_uuid,
+                "student_id": stu.student_id,
+                "name": stu.name,
+                "roll_number": stu.roll_number,
+                "campus_code": campus_map.get(stu.campus_id, stu.college),
+                "hostel_code": hostel_map.get(stu.hostel_id),
+                "room_number": stu.room_number,
+                "similarity": round(float(max_sim), 4),
+            }
+
+    matches = [m for m in best_by_student.values() if m["similarity"] >= request.threshold]
+    matches.sort(key=lambda m: m["similarity"], reverse=True)
+    return {
+        "has_match": len(matches) > 0,
+        "threshold": request.threshold,
+        "matches": matches[:5],
+    }
 
 @app.get("/admin/students/import-template")
 def download_student_import_template(
@@ -1196,7 +1502,11 @@ def save_face_template(
     if len(request.embedding) not in (128, 192):
         raise HTTPException(400, "Face embedding must contain 128 (ArcFace) or 192 (legacy) floats")
 
-    embedding_json = json.dumps(request.embedding)
+    normalized_emb = _normalize_vec([float(v) for v in request.embedding])
+    if normalized_emb is None:
+        raise HTTPException(400, "Face embedding contains invalid or zero-norm values")
+
+    embedding_json = json.dumps(normalized_emb)
 
     template = db.scalar(
         select(FaceTemplate).where(
@@ -1265,6 +1575,13 @@ def save_face_templates_batch(
     if len(dims) != 1 or next(iter(dims)) not in (128, 192):
         raise HTTPException(400, "All templates in batch must share dimension 128 or 192")
 
+    normalized_templates: List[List[float]] = []
+    for raw in request.templates:
+        norm = _normalize_vec([float(v) for v in raw])
+        if norm is None:
+            raise HTTPException(400, "One or more face templates contain invalid or zero-norm values")
+        normalized_templates.append(norm)
+
     dim = next(iter(dims))
     now = datetime.now(timezone.utc)
 
@@ -1280,7 +1597,7 @@ def save_face_templates_batch(
     db.flush()
 
     saved: List[FaceTemplate] = []
-    for idx, vec in enumerate(request.templates):
+    for idx, vec in enumerate(normalized_templates):
         tpl = FaceTemplate(
             student_uuid=student_uuid,
             model_name=request.model_name,
@@ -1366,16 +1683,16 @@ def sync_students(
 
     query = query.order_by(StudentRecord.updated_at.asc())
     students = db.scalars(query).all()
-    template_uuids = set(
-        db.scalars(select(FaceTemplate.student_uuid).where(FaceTemplate.is_active == True)).all()
-    )
+    arcface_uuids, legacy_uuids = _student_template_flags(db)
     campus_map = {c.id: c.campus_code for c in db.scalars(select(Campus)).all()}
     hostel_map = {h.id: h.hostel_code for h in db.scalars(select(Hostel)).all()}
     return [
         serialize_student(
             s,
             db,
-            has_template=(s.student_uuid in template_uuids),
+            has_template=(s.student_uuid in arcface_uuids),
+            has_arcface=(s.student_uuid in arcface_uuids),
+            has_legacy=(s.student_uuid in legacy_uuids),
             campus_map=campus_map,
             hostel_map=hostel_map,
         )
@@ -1431,12 +1748,20 @@ def sync_bundle(
         .join(StudentRecord, StudentRecord.student_uuid == FaceTemplate.student_uuid)
         .where(StudentRecord.is_active == True, FaceTemplate.is_active == True)
     )
-    today_str = date.today()
-    attendance_query = select(MealLogRecord).where(MealLogRecord.date == today_str)
+    today_utc = date.today()
+    attendance_query = select(MealLogRecord).where(
+        MealLogRecord.date >= today_utc - timedelta(days=1),
+        MealLogRecord.date <= today_utc + timedelta(days=1),
+    )
 
     if since is not None:
         student_query = student_query.where(StudentRecord.updated_at > since)
-        template_query = template_query.where(FaceTemplate.updated_at > since)
+        changed_tpl_uuids = select(FaceTemplate.student_uuid).where(
+            FaceTemplate.updated_at > since
+        )
+        template_query = template_query.where(
+            FaceTemplate.student_uuid.in_(changed_tpl_uuids)
+        )
     else:
         student_query = student_query.where(StudentRecord.is_active == True)
 
@@ -1446,17 +1771,22 @@ def sync_bundle(
 
     campus_map = {c.id: c.campus_code for c in db.scalars(select(Campus)).all()}
     hostel_map = {h.id: h.hostel_code for h in db.scalars(select(Hostel)).all()}
-    template_uuids = set(
-        db.scalars(select(FaceTemplate.student_uuid).where(FaceTemplate.is_active == True)).all()
-    )
+    arcface_uuids, legacy_uuids = _student_template_flags(db)
+    active_uuids = set(db.scalars(select(StudentRecord.student_uuid).where(StudentRecord.is_active == True)).all())
+    bio_cfg = _serialize_biometric_config(_get_or_create_biometric_config(db)).model_dump(mode="json")
 
     return {
         "server_time": datetime.now(timezone.utc).isoformat(),
+        "arcface_only_matching": True,
+        "reenrollment_needed_count": len(active_uuids - arcface_uuids),
+        "biometric_config": bio_cfg,
         "students": [
             serialize_student(
                 s,
                 db,
-                has_template=(s.student_uuid in template_uuids),
+                has_template=(s.student_uuid in arcface_uuids),
+                has_arcface=(s.student_uuid in arcface_uuids),
+                has_legacy=(s.student_uuid in legacy_uuids),
                 campus_map=campus_map,
                 hostel_map=hostel_map,
             ).model_dump(mode="json")
@@ -1527,6 +1857,11 @@ def batch_sync_attendance(
         if not student:
             errors.append({"attendance_uuid": item.attendance_uuid, "error": "Student not found"})
             continue
+        if not student.is_active:
+            errors.append({"attendance_uuid": item.attendance_uuid, "error": "Student is inactive"})
+            continue
+
+        score = None if item.verification_method == "Manual" else item.match_score
 
         log = MealLogRecord(
             attendance_uuid=item.attendance_uuid,
@@ -1540,7 +1875,7 @@ def batch_sync_attendance(
             date=item.date,
             timestamp=item.timestamp,
             verification_method=item.verification_method,
-            match_score=item.match_score,
+            match_score=score,
             campus_id=student.campus_id,
             hostel_id=student.hostel_id,
             recorded_by=user.id,
@@ -1577,6 +1912,8 @@ def record_attendance(
     student = db.scalar(select(StudentRecord).where(StudentRecord.student_uuid == request.student_uuid))
     if not student:
         raise HTTPException(404, "Student not found")
+    if not student.is_active:
+        raise HTTPException(400, "Student is inactive and cannot record attendance")
 
     # Check for existing attendance
     existing = db.scalar(
@@ -1593,6 +1930,7 @@ def record_attendance(
         )
 
     att_uuid = request.attendance_uuid or str(uuid4())
+    score = None if request.verification_method == "Manual" else request.match_score
 
     log = MealLogRecord(
         attendance_uuid=att_uuid,
@@ -1606,7 +1944,7 @@ def record_attendance(
         date=request.date,
         timestamp=datetime.now(timezone.utc),
         verification_method=request.verification_method,
-        match_score=request.match_score,
+        match_score=score,
         campus_id=student.campus_id,
         hostel_id=student.hostel_id,
         recorded_by=user.id,
@@ -1714,11 +2052,20 @@ def admin_summary(admin: Annotated[User, Depends(require_roles("admin"))], db: D
             select(func.count(MealLogRecord.id)).where(MealLogRecord.date == today, MealLogRecord.meal == m)
         ) or 0
 
+    arcface_uuids, legacy_uuids = _student_template_flags(db)
+    active_uuids = set(db.scalars(select(StudentRecord.student_uuid).where(StudentRecord.is_active == True)).all())
+    arcface_enrolled = len(active_uuids & arcface_uuids)
+    legacy_only = len((active_uuids & legacy_uuids) - arcface_uuids)
+    needs_reenrollment = len(active_uuids - arcface_uuids)
+
     return {
         "status": "success",
         "username": admin.username,
         "role": admin.role,
         "total_students": total_students,
+        "arcface_enrolled_students": arcface_enrolled,
+        "legacy_only_students": legacy_only,
+        "needs_reenrollment_students": needs_reenrollment,
         "hit_students": hit_students,
         "hicet_students": hicet_students,
         "hostel_breakdown": hostel_breakdown,

@@ -621,6 +621,8 @@ def init_room_models(Base, Campus, Hostel, StudentRecord, User, get_db, require_
             att_status = "PRESENT_MISMATCH"
             banner = "PRESENT – ROOM MISMATCH"
 
+        effective_score = None if req.verification_method == "Manual" else req.match_score
+
         rec = RoomAttendanceRecord(
             event_uuid=ev_uuid,
             session_id=sess.id,
@@ -629,7 +631,7 @@ def init_room_models(Base, Campus, Hostel, StudentRecord, User, get_db, require_
             observed_room_id=sess.room_id,
             attendance_status=att_status,
             verification_method=req.verification_method,
-            match_score=req.match_score,
+            match_score=effective_score,
             verified_by=user.id,
             verified_at=req.verified_at or datetime.now(timezone.utc),
             device_id=req.device_id,
@@ -971,6 +973,17 @@ def init_room_models(Base, Campus, Hostel, StudentRecord, User, get_db, require_
         _check_warden_hostel_access(user, room.hostel_id)
 
         s_date = req.session_date or date.today()
+        existing_in_progress = db.scalar(
+            select(RoomAttendanceSession).where(
+                RoomAttendanceSession.room_id == room.id,
+                RoomAttendanceSession.session_date == s_date,
+                RoomAttendanceSession.session_type == req.session_type,
+                RoomAttendanceSession.session_status == "In Progress",
+            ).order_by(RoomAttendanceSession.started_at.desc())
+        )
+        if existing_in_progress:
+            return _session_summary(db, existing_in_progress)
+
         sess = RoomAttendanceSession(
             hostel_id=room.hostel_id,
             floor_id=room.floor_id,

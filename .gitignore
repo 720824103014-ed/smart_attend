@@ -19,3 +19,11 @@ __pycache__/
 *.backup
 *.bak
 *.old
+
+# Keep any face photos / evaluation sets out of Git
+student_photos/
+eval_dataset/
+consented_dataset/
+test_photos/
+eval_results/
+eval_report.json
