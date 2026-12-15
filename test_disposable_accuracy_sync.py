@@ -342,5 +342,27 @@ def test_accuracy_sync_and_duplicates_on_disposable_sqlite():
                     assert synced_cfg["min_margin"] == 0.12
                     assert synced_cfg["required_consecutive_frames"] == 4
                     assert synced_cfg["calibrated_on_dataset"] is True
+
+                    # 6. Idempotent copy_data migration from source DB -> disposable target SQLite DB
+                    dst_path = os.path.join(tmpdir, "disposable_target.db")
+                    dst_engine = create_engine(
+                        f"sqlite+pysqlite:///{dst_path}",
+                        connect_args={"check_same_thread": False},
+                    )
+                    try:
+                        import migrate_local_postgres_to_supabase as mig
+
+                        summary1 = mig.copy_data(sqlite_engine, dst_engine)
+                        assert summary1["students_added"] == 5  # s_arc, s_legacy, s_none, s_inactive, s_room
+                        assert summary1["face_templates_added"] == 4
+                        assert summary1["meal_logs_added"] == 2
+
+                        # Re-running migration must add 0 duplicates
+                        summary2 = mig.copy_data(sqlite_engine, dst_engine)
+                        assert summary2["students_added"] == 0
+                        assert summary2["face_templates_added"] == 0
+                        assert summary2["meal_logs_added"] == 0
+                    finally:
+                        dst_engine.dispose()
         finally:
             sqlite_engine.dispose()
