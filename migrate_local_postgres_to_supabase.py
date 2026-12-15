@@ -12,7 +12,9 @@ Usage:
 
 import getpass
 import os
+import sys
 from typing import Dict
+from unittest.mock import patch
 
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, select, text
@@ -53,8 +55,35 @@ def normalize_target_url(raw_url: str) -> URL:
     return parsed
 
 
+def _load_schema_module(target_engine):
+    existing = sys.modules.get("main")
+    if existing is not None:
+        return existing
+    import dotenv
+
+    placeholders = {
+        **os.environ,
+        "JWT_SECRET": os.environ.get("JWT_SECRET") or "schema_only_placeholder_secret_32_chars",
+        "ADMIN_USERNAME": os.environ.get("ADMIN_USERNAME") or "admin",
+        "ADMIN_PASSWORD": os.environ.get("ADMIN_PASSWORD") or "schema_only_placeholder",
+        "WARDEN_USERNAME": os.environ.get("WARDEN_USERNAME") or "warden1",
+        "WARDEN_PASSWORD": os.environ.get("WARDEN_PASSWORD") or "schema_only_placeholder",
+        "ROOM_WARDEN_USERNAME": os.environ.get("ROOM_WARDEN_USERNAME") or "room_warden1",
+        "ROOM_WARDEN_PASSWORD": os.environ.get("ROOM_WARDEN_PASSWORD") or "schema_only_placeholder",
+    }
+    with (
+        patch.dict(os.environ, placeholders, clear=True),
+        patch.object(dotenv, "load_dotenv", return_value=False),
+        patch("database_config.build_database_config", return_value=(target_engine.url, "require")),
+        patch("database_config.create_app_engine", return_value=target_engine),
+    ):
+        import main as app_main
+
+        return app_main
+
+
 def copy_data(source_engine, target_engine) -> Dict[str, int]:
-    import main as app_main
+    app_main = _load_schema_module(target_engine)
 
     app_main.Base.metadata.create_all(target_engine)
     SrcSession = sessionmaker(bind=source_engine, autoflush=False, expire_on_commit=False)
@@ -428,7 +457,6 @@ if __name__ == "__main__":
         connect_args={"sslmode": target_url.query.get("sslmode", "require")},
     )
     try:
-        os.environ.setdefault("DATABASE_URL", str(target_url))
         summary = copy_data(src_eng, dst_eng)
         print("Migration finished:", summary)
     finally:
