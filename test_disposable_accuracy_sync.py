@@ -343,6 +343,42 @@ def test_accuracy_sync_and_duplicates_on_disposable_sqlite():
                     assert synced_cfg["required_consecutive_frames"] == 4
                     assert synced_cfg["calibrated_on_dataset"] is True
 
+                    # 5b. Paginated + compact float32 base64 sync/bundle & admin pagination
+                    import base64
+                    import struct
+
+                    page1 = client.get("/sync/bundle?offset=0&limit=2&compact=true", headers=warden_h)
+                    assert page1.status_code == 200
+                    p1_json = page1.json()
+                    assert p1_json["total_students"] >= 4
+                    assert len(p1_json["students"]) == 2
+                    assert p1_json["has_more"] is True
+                    assert p1_json["next_offset"] == 2
+
+                    page2 = client.get(
+                        f"/sync/bundle?offset={p1_json['next_offset']}&limit=2&compact=true",
+                        headers=warden_h,
+                    )
+                    assert page2.status_code == 200
+                    p2_json = page2.json()
+                    assert len(p2_json["students"]) >= 1
+
+                    compact_all = client.get("/sync/bundle?offset=0&limit=500&compact=true", headers=warden_h).json()
+                    assert compact_all["has_more"] is False
+                    arc_tpls = [t for t in compact_all["templates"] if t["embedding_dimension"] == 128]
+                    assert len(arc_tpls) >= 2
+                    assert "embedding_b64" in arc_tpls[0]
+                    assert "embedding" not in arc_tpls[0]
+                    decoded_floats = struct.unpack(
+                        "<128f",
+                        base64.b64decode(arc_tpls[0]["embedding_b64"]),
+                    )
+                    assert len(decoded_floats) == 128
+
+                    admin_page = client.get("/admin/students?skip=1&limit=2", headers=admin_h)
+                    assert admin_page.status_code == 200
+                    assert len(admin_page.json()) == 2
+
                     # 6. Idempotent copy_data migration from source DB -> disposable target SQLite DB
                     dst_path = os.path.join(tmpdir, "disposable_target.db")
                     dst_engine = create_engine(

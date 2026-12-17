@@ -1,9 +1,11 @@
+import base64
 import datetime as dt
 import io
 import json
 import math
 import os
 import re
+import struct
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any, Dict, List, Literal, Optional
@@ -14,6 +16,7 @@ import openpyxl
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from jwt.exceptions import InvalidTokenError
 from pwdlib import PasswordHash
@@ -264,8 +267,8 @@ class BiometricConfigRecord(Base):
     __tablename__ = "biometric_configs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    verified_threshold: Mapped[float] = mapped_column(Float, default=0.64, nullable=False)
-    single_candidate_threshold: Mapped[float] = mapped_column(Float, default=0.68, nullable=False)
+    verified_threshold: Mapped[float] = mapped_column(Float, default=0.83, nullable=False)
+    single_candidate_threshold: Mapped[float] = mapped_column(Float, default=0.87, nullable=False)
     ambiguous_floor: Mapped[float] = mapped_column(Float, default=0.48, nullable=False)
     min_margin: Mapped[float] = mapped_column(Float, default=0.10, nullable=False)
     required_consecutive_frames: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
@@ -428,8 +431,8 @@ class MealLogInfo(BaseModel):
     match_score: Optional[float]
 
 class BiometricConfigUpdate(BaseModel):
-    verified_threshold: float = Field(default=0.64, ge=0.40, le=0.95)
-    single_candidate_threshold: float = Field(default=0.68, ge=0.40, le=0.95)
+    verified_threshold: float = Field(default=0.83, ge=0.40, le=0.95)
+    single_candidate_threshold: float = Field(default=0.87, ge=0.40, le=0.95)
     ambiguous_floor: float = Field(default=0.48, ge=0.20, le=0.85)
     min_margin: float = Field(default=0.10, ge=0.0, le=0.50)
     required_consecutive_frames: int = Field(default=3, ge=2, le=8)
@@ -519,6 +522,8 @@ def log_audit(db: Session, user_id: Optional[int], action: str, entity_type: str
 # ==================================================
 
 def ensure_schema_columns():
+    global _PGVECTOR_AVAILABLE
+    _PGVECTOR_AVAILABLE = False
     Base.metadata.create_all(engine)
     if engine.dialect.name == "postgresql":
         with engine.begin() as conn:
@@ -532,6 +537,54 @@ def ensure_schema_columns():
             conn.execute(text("DROP INDEX IF EXISTS ix_face_templates_student_uuid;"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_face_templates_student_uuid ON face_templates(student_uuid);"))
             conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_student_model_template_idx ON face_templates(student_uuid, model_version, template_index);"))
+
+        # Optional pgvector upgrade for O(log N) duplicate detection across 5,000+ students
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
+                conn.execute(text("ALTER TABLE face_templates ADD COLUMN IF NOT EXISTS embedding_vec vector(128);"))
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_face_templates_vec_hnsw "
+                        "ON face_templates USING hnsw (embedding_vec vector_cosine_ops) "
+                        "WHERE is_active = TRUE AND embedding_dimension = 128;"
+                    )
+                )
+            with SessionLocal() as db:
+                missing_vec_rows = db.scalars(
+                    select(FaceTemplate).where(
+                        FaceTemplate.embedding_dimension == 128,
+                        FaceTemplate.is_active == True,
+                    )
+                ).all()
+                # Populate any row whose vector column is still NULL
+                null_ids = set(
+                    db.execute(
+                        text(
+                            "SELECT id FROM face_templates "
+                            "WHERE embedding_dimension = 128 AND is_active = TRUE AND embedding_vec IS NULL"
+                        )
+                    ).scalars().all()
+                )
+                for tpl in missing_vec_rows:
+                    if tpl.id not in null_ids:
+                        continue
+                    try:
+                        parsed = json.loads(tpl.embedding)
+                    except Exception:
+                        continue
+                    if isinstance(parsed, list) and len(parsed) == 128:
+                        norm = _normalize_vec([float(v) for v in parsed])
+                        if norm is not None:
+                            db.execute(
+                                text("UPDATE face_templates SET embedding_vec = CAST(:vec AS vector) WHERE id = :id"),
+                                {"vec": _pgvector_literal(norm), "id": tpl.id},
+                            )
+                if null_ids:
+                    db.commit()
+            _PGVECTOR_AVAILABLE = True
+        except Exception:
+            _PGVECTOR_AVAILABLE = False
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -636,6 +689,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -644,6 +698,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(room_router)
+
+_PGVECTOR_AVAILABLE = False
+
+
+def _pgvector_literal(vec: List[float]) -> str:
+    return "[" + ",".join(f"{v:.7f}" for v in vec) + "]"
+
+
+def _encode_embedding_b64(vec: List[float]) -> str:
+    packed = struct.pack(f"<{len(vec)}f", *(float(v) for v in vec))
+    return base64.b64encode(packed).decode("ascii")
+
+
+def _sync_pgvector_for_template(db: Session, template_id: int, vec: List[float]) -> None:
+    if not _PGVECTOR_AVAILABLE or len(vec) != 128 or engine.dialect.name != "postgresql":
+        return
+    try:
+        db.execute(
+            text("UPDATE face_templates SET embedding_vec = CAST(:vec AS vector) WHERE id = :id"),
+            {"vec": _pgvector_literal(vec), "id": template_id},
+        )
+    except Exception:
+        pass
 
 def _generate_next_student_id(db: Session) -> str:
     year = datetime.now().year
@@ -807,6 +884,11 @@ def _get_or_create_biometric_config(db: Session) -> BiometricConfigRecord:
     if cfg is None:
         cfg = BiometricConfigRecord()
         db.add(cfg)
+        db.commit()
+        db.refresh(cfg)
+    elif not cfg.calibrated_on_dataset and cfg.verified_threshold < 0.83:
+        cfg.verified_threshold = 0.83
+        cfg.single_candidate_threshold = max(cfg.single_candidate_threshold, 0.87)
         db.commit()
         db.refresh(cfg)
     return cfg
@@ -1125,6 +1207,53 @@ def check_duplicate_enrolled_face(
             raise HTTPException(400, "Face embedding contains invalid or zero values")
         probe_vecs.append(norm)
 
+    hostel_map = {h.id: h.hostel_code for h in db.scalars(select(Hostel)).all()}
+    campus_map = {c.id: c.campus_code for c in db.scalars(select(Campus)).all()}
+    best_by_student: Dict[str, Dict[str, Any]] = {}
+
+    if _PGVECTOR_AVAILABLE and engine.dialect.name == "postgresql":
+        excl = request.exclude_student_uuid or ""
+        for probe in probe_vecs:
+            vec_lit = _pgvector_literal(probe)
+            pg_rows = db.execute(
+                text(
+                    "SELECT ft.student_uuid, s.student_id, s.name, s.roll_number, "
+                    "s.campus_id, s.college, s.hostel_id, s.room_number, "
+                    "(1.0 - (ft.embedding_vec <=> CAST(:probe AS vector))) AS similarity "
+                    "FROM face_templates ft "
+                    "JOIN students s ON s.student_uuid = ft.student_uuid "
+                    "WHERE s.is_active = TRUE AND ft.is_active = TRUE "
+                    "AND ft.embedding_dimension = 128 AND ft.embedding_vec IS NOT NULL "
+                    "AND (:excl = '' OR s.student_uuid <> :excl) "
+                    "AND (1.0 - (ft.embedding_vec <=> CAST(:probe AS vector))) >= :thresh "
+                    "ORDER BY ft.embedding_vec <=> CAST(:probe AS vector) ASC "
+                    "LIMIT 25"
+                ),
+                {"probe": vec_lit, "excl": excl, "thresh": float(request.threshold)},
+            ).mappings().all()
+            for r in pg_rows:
+                suuid = r["student_uuid"]
+                sim = float(r["similarity"])
+                prev = best_by_student.get(suuid)
+                if prev is None or sim > prev["similarity"]:
+                    best_by_student[suuid] = {
+                        "student_uuid": suuid,
+                        "student_id": r["student_id"],
+                        "name": r["name"],
+                        "roll_number": r["roll_number"],
+                        "campus_code": campus_map.get(r["campus_id"], r["college"]),
+                        "hostel_code": hostel_map.get(r["hostel_id"]),
+                        "room_number": r["room_number"],
+                        "similarity": round(sim, 4),
+                    }
+        matches = sorted(best_by_student.values(), key=lambda m: m["similarity"], reverse=True)
+        return {
+            "has_match": len(matches) > 0,
+            "threshold": request.threshold,
+            "matches": matches[:5],
+            "engine": "pgvector",
+        }
+
     rows = db.execute(
         select(FaceTemplate, StudentRecord)
         .join(StudentRecord, StudentRecord.student_uuid == FaceTemplate.student_uuid)
@@ -1134,10 +1263,6 @@ def check_duplicate_enrolled_face(
             FaceTemplate.embedding_dimension == 128,
         )
     ).all()
-
-    hostel_map = {h.id: h.hostel_code for h in db.scalars(select(Hostel)).all()}
-    campus_map = {c.id: c.campus_code for c in db.scalars(select(Campus)).all()}
-    best_by_student: Dict[str, Dict[str, Any]] = {}
 
     for tpl, stu in rows:
         if request.exclude_student_uuid and stu.student_uuid == request.exclude_student_uuid:
@@ -1539,6 +1664,8 @@ def save_face_template(
         db.add(template)
 
     student.updated_at = now
+    db.flush()
+    _sync_pgvector_for_template(db, template.id, normalized_emb)
     db.commit()
     db.refresh(template)
 
@@ -1613,6 +1740,9 @@ def save_face_templates_batch(
         saved.append(tpl)
 
     student.updated_at = now
+    db.flush()
+    for tpl, vec in zip(saved, normalized_templates):
+        _sync_pgvector_for_template(db, tpl.id, vec)
     db.commit()
     for tpl in saved:
         db.refresh(tpl)
@@ -1736,38 +1866,79 @@ def sync_bundle(
     user: Annotated[User, Depends(require_roles("admin", "warden", "room_warden"))],
     db: DBSession,
     since: Optional[datetime] = None,
+    offset: int = Query(default=0, ge=0),
+    limit: Optional[int] = Query(default=None, ge=1, le=2000),
+    compact: bool = Query(default=False),
 ):
     """
     Single-trip fast sync endpoint returning active (or delta-updated) students,
-    face embeddings (both ArcFace 128-d multi-templates and legacy 192-d), and
+    face embeddings (ArcFace 128-d multi-templates and legacy 192-d), and
     today's attendance records for SQLite caching & duplicate prevention.
+    Supports pagination (`offset` + `limit`) and compact float32 base64
+    encoding (`compact=true`) for 5,000+ student rosters.
     """
     student_query = select(StudentRecord)
+    if since is not None:
+        student_query = student_query.where(StudentRecord.updated_at > since)
+    else:
+        student_query = student_query.where(StudentRecord.is_active == True)
+
+    total_students = int(
+        db.scalar(select(func.count()).select_from(student_query.subquery())) or 0
+    )
+
+    paged_student_query = student_query.order_by(StudentRecord.id.asc())
+    if offset > 0:
+        paged_student_query = paged_student_query.offset(offset)
+    if limit is not None:
+        paged_student_query = paged_student_query.limit(limit)
+
+    students = db.scalars(paged_student_query).all()
+    page_uuids = [s.student_uuid for s in students]
+
     template_query = (
         select(FaceTemplate)
         .join(StudentRecord, StudentRecord.student_uuid == FaceTemplate.student_uuid)
         .where(StudentRecord.is_active == True, FaceTemplate.is_active == True)
     )
-    today_utc = date.today()
-    attendance_query = select(MealLogRecord).where(
-        MealLogRecord.date >= today_utc - timedelta(days=1),
-        MealLogRecord.date <= today_utc + timedelta(days=1),
-    )
-
-    if since is not None:
-        student_query = student_query.where(StudentRecord.updated_at > since)
+    if limit is not None:
+        if since is not None:
+            # Delta mode: return templates for paged changed students OR template-only updates on first page
+            if offset == 0:
+                template_query = template_query.where(
+                    or_(
+                        FaceTemplate.student_uuid.in_(page_uuids) if page_uuids else False,
+                        FaceTemplate.updated_at > since,
+                    )
+                )
+            elif page_uuids:
+                template_query = template_query.where(FaceTemplate.student_uuid.in_(page_uuids))
+            else:
+                template_query = template_query.where(False)
+        else:
+            if page_uuids:
+                template_query = template_query.where(FaceTemplate.student_uuid.in_(page_uuids))
+            else:
+                template_query = template_query.where(False)
+    elif since is not None:
         changed_tpl_uuids = select(FaceTemplate.student_uuid).where(
             FaceTemplate.updated_at > since
         )
         template_query = template_query.where(
             FaceTemplate.student_uuid.in_(changed_tpl_uuids)
         )
-    else:
-        student_query = student_query.where(StudentRecord.is_active == True)
 
-    students = db.scalars(student_query.order_by(StudentRecord.name.asc())).all()
     templates = db.scalars(template_query.order_by(FaceTemplate.updated_at.asc())).all()
-    today_logs = db.scalars(attendance_query).all()
+
+    if offset == 0:
+        today_utc = date.today()
+        attendance_query = select(MealLogRecord).where(
+            MealLogRecord.date >= today_utc - timedelta(days=1),
+            MealLogRecord.date <= today_utc + timedelta(days=1),
+        )
+        today_logs = db.scalars(attendance_query).all()
+    else:
+        today_logs = []
 
     campus_map = {c.id: c.campus_code for c in db.scalars(select(Campus)).all()}
     hostel_map = {h.id: h.hostel_code for h in db.scalars(select(Hostel)).all()}
@@ -1775,10 +1946,33 @@ def sync_bundle(
     active_uuids = set(db.scalars(select(StudentRecord.student_uuid).where(StudentRecord.is_active == True)).all())
     bio_cfg = _serialize_biometric_config(_get_or_create_biometric_config(db)).model_dump(mode="json")
 
+    serialized_templates = []
+    for t in templates:
+        vec = json.loads(t.embedding)
+        tpl_item: Dict[str, Any] = {
+            "student_uuid": t.student_uuid,
+            "model_name": t.model_name,
+            "model_version": t.model_version,
+            "template_index": t.template_index,
+            "embedding_dimension": t.embedding_dimension,
+        }
+        if compact and isinstance(vec, list) and vec:
+            tpl_item["embedding_b64"] = _encode_embedding_b64(vec)
+        else:
+            tpl_item["embedding"] = vec
+        serialized_templates.append(tpl_item)
+
+    next_offset = offset + len(students)
+    has_more = (limit is not None) and (next_offset < total_students) and (len(students) > 0)
+
     return {
         "server_time": datetime.now(timezone.utc).isoformat(),
         "arcface_only_matching": True,
         "reenrollment_needed_count": len(active_uuids - arcface_uuids),
+        "total_students": total_students,
+        "offset": offset,
+        "next_offset": next_offset,
+        "has_more": has_more,
         "biometric_config": bio_cfg,
         "students": [
             serialize_student(
@@ -1792,17 +1986,7 @@ def sync_bundle(
             ).model_dump(mode="json")
             for s in students
         ],
-        "templates": [
-            {
-                "student_uuid": t.student_uuid,
-                "model_name": t.model_name,
-                "model_version": t.model_version,
-                "template_index": t.template_index,
-                "embedding_dimension": t.embedding_dimension,
-                "embedding": json.loads(t.embedding),
-            }
-            for t in templates
-        ],
+        "templates": serialized_templates,
         "today_attendance": [
             {
                 "attendance_uuid": l.attendance_uuid,
